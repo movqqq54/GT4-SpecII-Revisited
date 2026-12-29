@@ -475,6 +475,291 @@ struct RaceHud::Impl {
             if (s.signs[k] > 0)
                 draw_text(font("hm_16", 75, 1), x + 52 * k, y, 0, k == 0 ? kMeterBlue : kGt7Red, s.opacity, kNames[k]);
     }
+    void gx_quad(float x0, float y0, float x1, float y1, float x2, float y2, float x3, float y3, u32 c) {
+        const float xy[8] = {x0, y0, x1, y1, x2, y2, x3, y3};
+        SDL_Vertex v[4]{};
+        for (int i = 0; i < 4; ++i) {
+            const SDL_FRect at = to_ui({xy[2 * i], xy[2 * i + 1], 0, 0});
+            v[i].position = {at.x, at.y};
+            v[i].color = {float(c >> 24) / 255, float((c >> 16) & 255) / 255, float((c >> 8) & 255) / 255, float(c & 255) / 255 * opacity_now};
+        }
+        const int order[6] = {0, 1, 2, 0, 2, 3};
+        SDL_SetRenderDrawBlendMode(r, SDL_BLENDMODE_BLEND);
+        SDL_RenderGeometry(r, nullptr, v, 4, order, 6);
+    }
+    float opacity_now = 1;
+    // ---- GT7 layout drawn with plain quads; positions measured on a 736x414 GT7 picture ----
+    void gx_line(float x0, float y0, float x1, float y1, float t, u32 c) {
+        const float dx = x1 - x0, dy = y1 - y0, n = std::sqrt(dx * dx + dy * dy);
+        if (n <= 0) return;
+        const float ex = dx / n * t / 2, ey = dy / n * t / 2;
+        gx_quad(x0 - ex - ey, y0 - ey + ex, x1 + ex - ey, y1 + ey + ex, x1 + ex + ey, y1 + ey - ex, x0 - ex + ey, y0 - ey - ex, c);
+    }
+    void gx_rect(float x, float y, float w, float h, u32 c) { gx_quad(x, y, x + w, y, x + w, y + h, x, y + h, c); }
+    void gx_arc(float cx, float cy, float rad, float a0, float a1, float t, u32 c) { // degrees, 0 is up, clockwise
+        constexpr int n = 24;
+        auto px = [&](int i) { return cx + rad * std::sin((a0 + (a1 - a0) * i / n) * 0.0174533f); };
+        auto py = [&](int i) { return cy - rad * std::cos((a0 + (a1 - a0) * i / n) * 0.0174533f); };
+        for (int i = 0; i < n; ++i) gx_line(px(i), py(i), px(i + 1), py(i + 1), t, c);
+    }
+    static const char* gx_glyph(char ch) {
+        static const char* d[] = {"204046060020", "102026", "004043030646", "00404606 1343", "000343 4046", "400003434606",
+                                  "400006464303", "004046", "0040460600 0343", "064640000343"};
+        static const char* a[] = {"06004046 0343", "00304142334445360600 0333", "40000646", "00304145360600", "40000646 0333",
+                                  "400006 0333", "400006464323", "0006 4046 0343", "1030 2026 1636", "40460604", "0006 400346",
+                                  "000646", "0600234046", "06004640", "0040460600", "0600404303", "0040460600 2446",
+                                  "0600404303 2346", "400003434606", "0040 2026", "00064640", "002640", "0016233640",
+                                  "0046 4006", "002340 2326", "00400646"};
+        if (ch >= '0' && ch <= '9') return d[ch - '0'];
+        if (ch >= 'a' && ch <= 'z') ch = char(ch - 32);
+        if (ch >= 'A' && ch <= 'Z') return a[ch - 'A'];
+        switch (ch) {
+        case '-': return "1333";
+        case '+': return "1333 2124";
+        case '/': return "4006";
+        case '.': return "2526";
+        case ':': return "2122 2425";
+        case '\'': return "2021";
+        default: return "";
+        }
+    }
+    static float gx_step(char ch, float h) { return h * (ch == '.' || ch == ':' || ch == ' ' || ch == '\'' ? 0.42f : 0.88f); }
+    float gx_width(const std::string& t, float h) const {
+        float w = 0;
+        for (char ch : t) w += gx_step(ch, h);
+        return w;
+    }
+    // y is the baseline; align 0 left, 1 middle, 2 right; wide stretches the letters; corners are rounded
+    void gx_text(float x, float y, float h, const std::string& t, u32 c, int align = 0, float weight = 0.13f, float wide = 1) {
+        x -= gx_width(t, h) * wide * align / 2;
+        const float ux = h * 0.16f * wide, uy = h / 6, th = h * weight;
+        for (char ch : t) {
+            const float ox = x + (gx_step(ch, h) * wide - 4 * ux) / 2, round = h * ((ch >= '0' && ch <= '9') ? 0.24f : 0.1f);
+            const char* p = ch == '<' ? "300336" : ch == '>' ? "103316" : gx_glyph(ch);
+            while (p[0]) {
+                float px[10], py[10];
+                int n = 0;
+                for (; p[0] && p[0] != ' ' && n < 10; p += 2, ++n) px[n] = ox + (p[0] - '0') * ux, py[n] = y - h + (p[1] - '0') * uy;
+                if (p[0] == ' ') ++p;
+                float lx = px[0], ly = py[0];
+                for (int i = 1; i + 1 < n; ++i) {
+                    const float ix = px[i] - px[i - 1], iy = py[i] - py[i - 1], qx = px[i + 1] - px[i], qy = py[i + 1] - py[i];
+                    const float il = std::sqrt(ix * ix + iy * iy), ql = std::sqrt(qx * qx + qy * qy);
+                    if (il <= 0 || ql <= 0) continue;
+                    const float ri = std::min(round, il / 2) / il, rq = std::min(round, ql / 2) / ql;
+                    const float ax = px[i] - ix * ri, ay = py[i] - iy * ri, bx = px[i] + qx * rq, by = py[i] + qy * rq;
+                    gx_line(lx, ly, ax, ay, th, c);
+                    lx = ax, ly = ay;
+                    for (int k = 1; k <= 5; ++k) {
+                        const float u = k / 5.0f, v = 1 - u;
+                        const float nx = v * v * ax + 2 * u * v * px[i] + u * u * bx, ny = v * v * ay + 2 * u * v * py[i] + u * u * by;
+                        gx_line(lx, ly, nx, ny, th, c);
+                        lx = nx, ly = ny;
+                    }
+                }
+                if (n > 1) gx_line(lx, ly, px[n - 1], py[n - 1], th, c);
+            }
+            x += gx_step(ch, h) * wide;
+        }
+    }
+    void gx_disc(float cx, float cy, float rad, u32 c) {
+        for (int i = 0; i < 24; i += 2) {
+            auto px = [&](int k) { return cx + rad * std::sin(k * 0.2617994f); };
+            auto py = [&](int k) { return cy - rad * std::cos(k * 0.2617994f); };
+            gx_quad(cx, cy, px(i), py(i), px(i + 1), py(i + 1), px(i + 2), py(i + 2), c);
+        }
+    }
+    static std::string gx_time(s64 ms) {
+        if (ms < 0) return "--:--.---";
+        char b[24];
+        std::snprintf(b, sizeof b, "%d:%02d.%03d", int(ms / 60000), int(ms / 1000 % 60), int(ms % 1000));
+        return b;
+    }
+    void gx_flag(int kind, float x, float y) {
+        auto f = [&](float dx, float dy, float w, float h, u32 c) { gx_rect(x + dx, y + dy, w, h, c); };
+        switch (kind) {
+        case 0: f(0, 0, 5, 10, 0x009246FF); f(5, 0, 5, 10, 0xF5F5F5FF); f(10, 0, 5, 10, 0xCE2B37FF); break;
+        case 1: f(0, 0, 5, 10, 0x002395FF); f(5, 0, 5, 10, 0xF5F5F5FF); f(10, 0, 5, 10, 0xED2939FF); break;
+        case 2: f(0, 0, 15, 3.4f, 0x141414FF); f(0, 3.3f, 15, 3.4f, 0xDD0000FF); f(0, 6.6f, 15, 3.4f, 0xFFCE00FF); break;
+        case 3: f(0, 0, 15, 10, 0xF5F5F5FF); for (int i = 0; i < 4; ++i) f(0, i * 2.9f, 15, 1.4f, 0xB22234FF); f(0, 0, 7, 5.5f, 0x3C3B6EFF); break;
+        case 4: f(0, 0, 15, 10, 0xF5F5F5FF); f(5, 2.5f, 5, 5, 0xBC002DFF); break;
+        case 5: f(0, 0, 15, 10, 0x009C3BFF); f(3, 2, 9, 6, 0xFFDF00FF); f(5.5f, 3, 4, 4, 0x002776FF); break;
+        default: f(0, 0, 15, 5, 0xE70011FF); f(0, 5, 15, 5, 0xF5F5F5FF); break; // the player
+        }
+    }
+    void gx_draw(const HudState& s) {
+        constexpr u32 W = 0xF5F6F8FF, G = 0xAAAEB6E0, DIM = 0x6A6E76D0, BOX = 0x10131AB8, RED = 0xD60014FF;
+        const float push = gt7_push(), L = -push, R = 640 + push;
+        auto X = [&](float px) { return L + px * 1.159f; };
+        auto T = [](float py) { return py * 1.159f; };
+        auto M = [](float px) { return 320 + (px - 368) * 1.159f; };
+        auto RX = [&](float px) { return R - (736 - px) * 1.159f; };
+        if (s.show_position && !s.license) {
+            gx_rect(X(16), T(15), 32, 33, BOX);
+            gx_text(X(30), T(36), 17, std::to_string(std::clamp(s.place, 1, 99)), W, 1);
+            gx_text(X(51), T(24), 8, "POSITION", W);
+            if (s.field_size > 1) gx_text(X(51), T(40), 13, "/" + std::to_string(s.field_size), W);
+        }
+        if (s.show_lap && !s.no_lap) {
+            gx_text(X(113), T(24), 8, "LAPS", W);
+            gx_text(X(113), T(40), 13, std::to_string(std::max(0, s.lap)) + (s.laps > 0 ? "/" + std::to_string(s.laps) : ""), W);
+        }
+        if (s.standings.size() > 1 && !s.license) {
+            float y = T(67);
+            const int me = std::clamp(s.place, 1, int(s.standings.size()));
+            auto gap = [&](s64 ms) {
+                char b[24];
+                std::snprintf(b, sizeof b, "+%.3f", double(ms) / 1000);
+                return std::string(b);
+            };
+            auto interval = [&](s64 ms) {
+                gx_rect(X(66), y, 45, 12, BOX);
+                gx_text(X(66) + 42, y + 9.5f, 7, gap(ms), W, 2);
+                y += 13;
+            };
+            const HudState::Standing* before = nullptr;
+            for (size_t i = 0; i < s.standings.size(); ++i) {
+                const auto& st = s.standings[i];
+                if (st.place > 3 && (st.place < me - 2 || st.place > me + 2) && s.standings.size() > 8) continue;
+                if (before && (st.player || before->player) && st.gap_ms >= 0 && before->gap_ms >= 0)
+                    interval(std::max<s64>(0, st.gap_ms - before->gap_ms));
+                gx_rect(X(16), y, 108, 17, st.player ? 0xEEF0F4F0u : BOX);
+                gx_rect(X(16), y, 17, 17, 0x05070BE0);
+                gx_text(X(16) + 8.5f, y + 12.5f, 8, std::to_string(st.place), W, 1);
+                std::string name = st.name.substr(0, st.name.find(' ', st.name.find(' ') + 1)); // the first two words
+                while (!name.empty() && gx_width(name, 7) > 70) name.pop_back();
+                gx_text(X(16) + 20, y + 12, 7, name, st.player ? 0x08090CFFu : W);
+                gx_flag(st.player ? 6 : int(i % 6), X(16) + 91, y + 3.5f);
+                if (st.player && st.gap_ms > 0) {
+                    gx_rect(X(16) + 109, y, 46, 17, RED);
+                    gx_text(X(16) + 152, y + 12, 7, gap(st.gap_ms), W, 2);
+                }
+                y += 18;
+                before = &st;
+            }
+        }
+        if (s.show_time) {
+            gx_rect(M(325), T(93), 100, 17, 0x20242CC8);
+            gx_text(320, T(105), 9, gx_time(s.lap_ms >= 0 ? s.lap_ms : s.total_ms), W, 1, 0.12f, 1.25f);
+            gx_rect(RX(662), T(115), 16, 15, W);
+            gx_text(RX(662) + 8, T(115) + 11.5f, 8, "1", 0x08090CFF, 1);
+            gx_rect(RX(662) + 16, T(115), 68, 15, BOX);
+            gx_text(RX(662) + 80, T(115) + 11, 7, gx_time(s.best_ms), W, 2);
+        }
+        if (!s.show_meter) return;
+        constexpr float k = 0.29f;
+        constexpr u32 PANEL = 0x0E101690, OFF = 0x50545CA0, ICON = 0x1A1C22FF;
+        auto x = [&](float u) { return 320 + (u - 728) * k; };
+        auto y = [&](float v) { return 478 - (262 - v) * k; };
+        auto line = [&](float u0, float v0, float u1, float v1, float t, u32 c) { gx_line(x(u0), y(v0), x(u1), y(v1), t * k, c); };
+        auto text = [&](float u, float v, float h, const std::string& t, u32 c, int al, float wt, float wide) { gx_text(x(u), y(v), h * k, t, c, al, wt, wide); };
+        auto box = [&](float u, float v, float w, float h, u32 c) { gx_rect(x(u), y(v), w * k, h * k, c); };
+        auto tri = [&](float u, float v, float d, u32 c) { gx_quad(x(u + d), y(v), x(u), y(v - 14), x(u), y(v), x(u), y(v + 14), c); };
+        gx_quad(x(430), y(122), x(1028), y(122), x(968), y(224), x(492), y(224), PANEL);
+        // the curved rev bar, its color rising with the revs
+        const float revs = std::clamp(s.rpm / std::max(1.0f, s.rev_dial), 0.0f, 1.0f);
+        const u32 lit = s.shift_lamp ? 0x50E6F0FFu : revs > 0.75f ? 0xF29AD0FFu : 0xE60F14FFu;
+        for (int i = 0; i < 74; ++i) {
+            const float u = 434 + i * 8.0f, q = (u - 728) / 295;
+            box(u, 86 + 24 * q * q, 6, 22, i < revs * 74 ? lit : OFF);
+        }
+        gx_disc(x(692), y(72), 4 * k, RED);
+        // speed, divider, gear and the suggested gear
+        text(704, 182, 44, std::to_string(int(std::abs(s.speed) * (mph ? 2.2369363f : 3.6f))), W, 2, 0.14f, 1.45f);
+        text(706, 213, 17, mph ? "mph" : "km/h", W, 2, 0.12f, 1);
+        line(729, 122, 729, 218, 3, G);
+        text(797, 201, 62, s.gear < 0 ? "R" : s.gear == 0 ? "N" : std::to_string(s.gear), W, 1, 0.14f, 1.45f);
+        if (s.suggested_gear > 0) {
+            box(862, 137, 63, 50, 0xF0000CFF);
+            text(908, 177, 30, std::to_string(s.suggested_gear), ICON, 1, 0.15f, 1);
+        }
+        text(891, 212, 15, "TM", W, 1, 0.13f, 1);
+        tri(448, 227, -28, DIM);
+        tri(1008, 227, 28, DIM);
+        // brackets, pedal bars
+        line(377, 101, 377, 238, 4, G);
+        line(1080, 101, 1080, 238, 4, G);
+        for (float v : {101.0f, 170.0f, 238.0f}) line(337, v, 377, v, 4, G), line(1080, v, 1118, v, 4, G);
+        box(360, 233 - 127 * std::clamp(s.brake, 0.0f, 1.0f), 13, 127 * std::clamp(s.brake, 0.0f, 1.0f), RED);
+        box(1087, 106, 17, 127, OFF);
+        box(1087, 233 - 127 * std::clamp(s.throttle, 0.0f, 1.0f), 17, 127 * std::clamp(s.throttle, 0.0f, 1.0f), W);
+        gx_disc(x(327), y(170), 14 * k, W);
+        line(318, 170, 336, 170, 5, ICON);
+        text(1128, 182, 26, "><", W, 1, 0.1f, 1);
+        // round lamps
+        const float lu[] = {210, 270, 210, 270, 1183, 1243, 1183, 1243}, lv[] = {140, 140, 198, 198, 140, 140, 198, 198};
+        const char* sign[] = {"ABS", "!", "TCS", "+", "", "+", "ASM", "!"};
+        for (int i = 0; i < 8; ++i) {
+            const bool on = i == 0 || i == 4;
+            gx_disc(x(lu[i]), y(lv[i]), 24 * k, on ? W : 0x15171DC0u);
+            text(lu[i], lv[i] + 7, 14, sign[i], on ? ICON : DIM, 1, 0.16f, 1);
+        }
+        text(1178, 152, 24, "D", ICON, 0, 0.18f, 1);
+        for (float v : {132.0f, 140.0f, 148.0f}) line(1165, v, 1177, v, 4, ICON);
+        // fuel: half dial, battery, triangle, odometer
+        gx_arc(x(77), y(170), 58 * k, -90, 90, 5 * k, W);
+        line(77, 112, 77, 126, 4, W);
+        text(4, 180, 20, "E", W, 1, 0.14f, 1);
+        text(149, 180, 20, "F", W, 1, 0.14f, 1);
+        box(49, 157, 56, 25, W);
+        box(53, 161, 48, 17, ICON);
+        box(55, 163, 44 * std::clamp(s.fuel, 0.0f, 1.0f), 13, 0x2EE66BFF);
+        gx_quad(x(118), y(188), x(128), y(202), x(108), y(202), x(108), y(202), 0x2EE66BFF);
+        if (s.odometer_m) {
+            char b[24];
+            std::snprintf(b, sizeof b, "%03u %03u.%u", unsigned(*s.odometer_m / 1000000), unsigned(*s.odometer_m / 1000 % 1000), unsigned(*s.odometer_m / 100 % 10));
+            text(77, 240, 20, b, W, 1, 0.13f, 1);
+        }
+        // boost dial
+        if (s.turbo) {
+            gx_arc(x(1378), y(170), 58 * k, -100, 100, 5 * k, W);
+            for (int d = -180; d <= -110; d += 9) gx_arc(x(1378), y(170), 52 * k, float(d), float(d + 3), 14 * k, G);
+            text(1378, 103, 17, "1", W, 1, 0.14f, 1), text(1307, 178, 17, "0", W, 1, 0.14f, 1), text(1450, 178, 17, "2", W, 1, 0.14f, 1);
+            text(1378, 251, 17, "-1", W, 1, 0.14f, 1), text(1420, 205, 16, "x100", W, 1, 0.13f, 1), text(1418, 228, 16, "kPa", W, 1, 0.13f, 1);
+            const float ang = (-100 + 200 * std::clamp((s.boost + 1) / 3, 0.0f, 1.0f)) * 0.0174533f;
+            line(1378, 170, 1378 + 46 * std::sin(ang), 170 - 46 * std::cos(ang), 6, RED);
+            gx_disc(x(1378), y(170), 13 * k, W);
+        }
+        // tires round the car, seen from above
+        const u32 tire = s.tire_wear > 0.5f ? W : s.tire_wear > 0.25f ? 0xFFC400FFu : RED;
+        for (float u : {-140.0f, -42.0f})
+            for (float v : {108.0f, 180.0f}) box(u, v, 17, 52, tire);
+        gx_disc(x(-86), y(135), 25 * k, 0x8A909AD0);
+        box(-111, 135, 50, 76, 0x8A909AD0);
+        gx_disc(x(-86), y(211), 25 * k, 0x8A909AD0);
+        box(-103, 150, 34, 30, ICON);
+        text(-86, 100, 18, "CM", W, 1, 0.15f, 1);
+        text(-86, 260, 18, "CM", W, 1, 0.15f, 1);
+        line(-170, 101, -170, 238, 4, G);
+        for (float v : {101.0f, 170.0f, 238.0f}) line(-205, v, -170, v, 4, G);
+        gx_text(X(16), 476, 10, gx_time(s.total_ms), W);
+    }
+    void gx_screen(const HudState& s) {
+        opacity_now = std::clamp(s.opacity, 0.0f, 1.0f);
+        const DisplayRect course{640 + gt7_push() - 175, 16, 160, 84};
+        draw_map(s, &course);
+        gx_draw(s);
+        const DisplayRect box{505, 334, 90, 48}; // the track map zoomed on the player
+        if (map_texture && s.show_map && !s.cars.empty() && map.image.width > 0) {
+            float mx, my;
+            map.map(s.cars[0].x, s.cars[0].z, mx, my);
+            const SDL_FRect c = to_ui(box), dst = to_ui({box.x + box.w / 2 - mx * 3, box.y + box.h / 2 - my * 3, map.image.width * 3.0f, map.image.height * 3.0f});
+            const SDL_Rect clip{int(c.x), int(c.y), int(c.w), int(c.h)};
+            SDL_SetRenderClipRect(r, &clip);
+            SDL_SetTextureAlphaMod(map_texture, u8(255 * opacity_now));
+            SDL_RenderTexture(r, map_texture, nullptr, &dst);
+            SDL_SetRenderClipRect(r, nullptr);
+            gx_rect(box.x + box.w / 2 - 2, box.y + box.h / 2 - 2, 4, 4, 0xE80012FF);
+            gx_text(box.x + box.w / 2, box.y + box.h + 9, 6, "< TRACK MAP >", 0xF5F6F8FF, 1);
+        }
+        {
+            const EdgeScope middle(0);
+            draw_words(s);
+        }
+        draw_refuel(s);
+        const EdgeScope bottom(1);
+        draw_status(s, 320, s.driver_view ? 330.0f : 378.0f);
+    }
     void draw_gt7_top(const HudState& s) {
         const float o = s.opacity, L = -gt7_push(), R = gt7_push();
         const DisplayRect map_box{498 + R, 14, 128, 104};
@@ -2257,7 +2542,7 @@ void RaceHud::draw(Ui& ui, const HudState& s) {
     if (mod) {
         impl_->draw_mod(s);
     } else if (gt7) {
-        impl_->draw_gt7_top(s);
+        impl_->gx_screen(s);
     } else {
         impl_->draw_map(s);
         impl_->draw_top(s);
@@ -2274,8 +2559,8 @@ void RaceHud::draw(Ui& ui, const HudState& s) {
     if (s.steering && !s.split) impl_->draw_steering(s);
     if (mod) return;
     if (s.hybrid) impl_->draw_hybrid_panel(s);
-    else if (gt7 && s.driver_view) impl_->draw_gt7_driver(s);
-    else if (gt7) impl_->draw_gt7_chase(s);
+    else if (gt7 && s.driver_view) {}
+    else if (gt7) {}
     else if (s.driver_view) impl_->draw_driver_panel(s);
     else impl_->draw_chase_panel(s);
 }
