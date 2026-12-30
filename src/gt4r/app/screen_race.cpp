@@ -6561,8 +6561,8 @@ public:
                 hud_state_.show_g_meter = d.g_meter;
                 if (!d.suggested_gear) hud_state_.suggested_gear = -1, hud_state_.suggested_blink = false;
                 // (With the steering display on, the small panel in every view: 0x3A1EE0, 0x1C8058 in SCUS-97436.)
-                if (!d.steering) hud_state_.steering.reset();
-                else if (hud_state_.steering) hud_state_.driver_view = hud_state_.hybrid = false;
+                if (!d.steering && !hud_state_.gt7) hud_state_.steering.reset(); // (GT7 style: the dot over the rev bar)
+                else if (hud_state_.steering && !hud_state_.gt7) hud_state_.driver_view = hud_state_.hybrid = false;
                 hud_state_.replay_display = race_->viewing() && race_->view().style() == race::ReplayStyle::Display;
                 hud_state_.replay_paused = replay_paused_;
                 hud_state_.touch_controls = app.touch_control_bounds(); // (the meters clear of them)
